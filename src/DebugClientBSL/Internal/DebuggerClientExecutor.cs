@@ -1,7 +1,9 @@
 ﻿using System;
+using System.Diagnostics;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using com.github.yukon39.DebugBSL.Client.Data;
 using com.github.yukon39.DebugBSL.data;
@@ -12,6 +14,8 @@ namespace com.github.yukon39.DebugBSL.Client.Internal
 {
     public class DebuggerClientExecutor
     {
+        private static readonly TimeSpan PollBodyTimeout = TimeSpan.FromSeconds(120);
+
         private readonly HttpClient Client;
         private readonly Uri RootUrl;
 
@@ -40,37 +44,60 @@ namespace com.github.yukon39.DebugBSL.Client.Internal
             client.Timeout = TimeSpan.FromSeconds(15);
         }
 
-        public async Task<T> ExecuteAsync<T>(IRDBGRequest request, RequestParameters parameters) where T : IRDBGResponse
+        public Task<T> ExecuteAsync<T>(IRDBGRequest request, RequestParameters parameters) where T : IRDBGResponse =>
+            ExecuteAsync<T>(request, parameters, readPollBodySeparately: false, CancellationToken.None);
+
+        internal Task<T> ExecutePollAsync<T>(IRDBGRequest request, RequestParameters parameters, CancellationToken cancellationToken)
+            where T : IRDBGResponse => ExecuteAsync<T>(request, parameters, readPollBodySeparately: true, cancellationToken);
+
+        private async Task<T> ExecuteAsync<T>(IRDBGRequest request, RequestParameters parameters,
+            bool readPollBodySeparately, CancellationToken cancellationToken) where T : IRDBGResponse
         {
-            var requesrUrl = parameters.RequestUrl(RootUrl);
+            var requestUrl = parameters.RequestUrl(RootUrl);
 
             var requestContent = DebuggerXmlSerializer.Serialize(request);
 
-            var responseContent = await HttpResponseContent(requesrUrl, requestContent);
+            var elapsed = CoverageTrace.Enabled ? Stopwatch.StartNew() : null;
+            try
+            {
+                var responseContent = await HttpResponseContent(requestUrl, requestContent, parameters.Command,
+                    elapsed, readPollBodySeparately, cancellationToken).ConfigureAwait(false);
+                if (string.IsNullOrEmpty(responseContent))
+                    return Activator.CreateInstance<T>();
 
-            if (string.IsNullOrEmpty(responseContent))
-            {
-                return Activator.CreateInstance<T>();
-            }
-            else
-            {
                 return DebuggerXmlSerializer.Deserialize<T>(responseContent);
             }
+            catch (Exception exception)
+            {
+                if (elapsed != null)
+                    CoverageTrace.Write($"http command={parameters.Command} failed elapsed-ms={elapsed.ElapsedMilliseconds} error={exception.GetType().Name}");
+
+                throw;
+            }
+
         }
 
-        private async Task<string> HttpResponseContent(Uri requestUrl, string requestContent)
+        private async Task<string> HttpResponseContent(Uri requestUrl, string requestContent, string command,
+            Stopwatch elapsed, bool readPollBodySeparately, CancellationToken cancellationToken)
         {
 
             var content = new StringContent(requestContent, Encoding.UTF8, "application/xml");
 
-            var httpRequest = new HttpRequestMessage(HttpMethod.Post, requestUrl);
+            using var httpRequest = new HttpRequestMessage(HttpMethod.Post, requestUrl);
             httpRequest.Content = content;
             httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/xml"));
             httpRequest.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("gzip"));
 
-            var httpResponse = await Client.SendAsync(httpRequest);
+            var completion = readPollBodySeparately ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead;
+            using var httpResponse = await Client.SendAsync(httpRequest, completion, cancellationToken).ConfigureAwait(false);
+            if (readPollBodySeparately && elapsed != null)
+                CoverageTrace.Write($"http command={command} headers status={(int)httpResponse.StatusCode} elapsed-ms={elapsed.ElapsedMilliseconds} content-length={httpResponse.Content.Headers.ContentLength}");
 
-            var responseContent = await httpResponse.Content.ReadAsStringAsync();
+            var responseContent = readPollBodySeparately
+                ? await ReadPollBodyAsync(httpResponse.Content, cancellationToken).ConfigureAwait(false)
+                : await httpResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            if (elapsed != null)
+                CoverageTrace.Write($"http command={command} status={(int)httpResponse.StatusCode} elapsed-ms={elapsed.ElapsedMilliseconds} response-chars={responseContent.Length} encoding={string.Join(",", httpResponse.Content.Headers.ContentEncoding)}");
             if (httpResponse.IsSuccessStatusCode)
             {
                 return responseContent;
@@ -94,6 +121,13 @@ namespace com.github.yukon39.DebugBSL.Client.Internal
 
                 throw new Exception(description);
             }
+        }
+
+        private async Task<string> ReadPollBodyAsync(HttpContent content, CancellationToken cancellationToken)
+        {
+            using var bodyDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            bodyDeadline.CancelAfter(PollBodyTimeout);
+            return await content.ReadAsStringAsync(bodyDeadline.Token).ConfigureAwait(false);
         }
     }
 }

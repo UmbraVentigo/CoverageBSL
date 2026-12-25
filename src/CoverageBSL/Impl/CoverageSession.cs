@@ -30,21 +30,43 @@ namespace com.github.yukon39.CoverageBSL.Impl
 
             if (DebuggerSession.IsAttached())
             {
-                var data = new HTTPServerInitialDebugSettingsData();
+                try
+                {
+                    await ConfigureTargetsAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    try
+                    {
+                        await DebuggerSession.DetachAsync().ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Preserve the original target registration error.
+                    }
 
-                var autoAttachSettings = new DebugAutoAttachSettings();
-                autoAttachSettings.TargetType.AddRange(TargetTypes);
-                autoAttachSettings.AreaName.AddRange(AreaNames);
-
-                var targetsManager = DebuggerSession.GetTargetsManager();
-
-                await targetsManager.InitSettingsAsync(data);
-                await targetsManager.SetAutoAttachSettingsAsync(autoAttachSettings);
-                (await targetsManager.AttachedTargetsStatesAsync(""))
-                    .ForEach(async x => await targetsManager.AttachDebugTargetAsync(x.TargetID.TargetIdLight));
+                    throw;
+                }
             }
 
             return result;
+        }
+
+        private async Task ConfigureTargetsAsync()
+        {
+            var data = new HTTPServerInitialDebugSettingsData();
+
+            var autoAttachSettings = new DebugAutoAttachSettings();
+            autoAttachSettings.TargetType.AddRange(TargetTypes);
+            autoAttachSettings.AreaName.AddRange(AreaNames);
+
+            var targetsManager = DebuggerSession.GetTargetsManager();
+
+            await targetsManager.InitSettingsAsync(data).ConfigureAwait(false);
+            await targetsManager.SetAutoAttachSettingsAsync(autoAttachSettings).ConfigureAwait(false);
+            var targets = await targetsManager.AttachedTargetsStatesAsync("").ConfigureAwait(false);
+            foreach (var target in targets)
+                await targetsManager.AttachDebugTargetAsync(target.TargetID.TargetIdLight).ConfigureAwait(false);
         }
 
         public void Detach() =>

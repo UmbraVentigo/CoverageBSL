@@ -1,11 +1,14 @@
 ﻿using com.github.yukon39.DebugBSL.Client.Data;
+using com.github.yukon39.DebugBSL.Client.Impl;
 using com.github.yukon39.DebugBSL.Client.Tests;
 using com.github.yukon39.DebugBSL.data.core;
 using com.github.yukon39.DebugBSL.debugger.debugRDBGRequestResponse;
 using NUnit.Framework;
 using System;
+using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace com.github.yukon39.DebugBSL.Client.Internal.Tests
@@ -52,6 +55,33 @@ namespace com.github.yukon39.DebugBSL.Client.Internal.Tests
 
             // then
             Assert.That(response, Is.InstanceOf<MiscRDbgGetAPIVerResponse>());
+        }
+
+        [Test]
+        public async Task TestPollCanReadBodyBeyondTheHeaderTimeout()
+        {
+            var messageHandler = new MockHttpMessageHandler();
+            var content = new SlowContent(DebuggerXmlSerializer.Serialize(new RDBGPingDebugUIResponse()));
+            messageHandler.Enqueue(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+            using var client = new HttpClient(messageHandler) { Timeout = TimeSpan.FromMilliseconds(100) };
+            var executor = DebuggerClientExecutor.Create(new Uri("http://localhost"), client);
+            using var session = DebuggerClientSession.NewInstance(executor, "testAlias");
+
+            await session.PingAsync();
+
+            Assert.That(content.Delivered, Is.True);
+        }
+
+        private sealed class SlowContent(string xml) : StringContent(xml)
+        {
+            public bool Delivered { get; private set; }
+
+            protected override async Task SerializeToStreamAsync(Stream stream, TransportContext context, CancellationToken cancellationToken)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken);
+                await base.SerializeToStreamAsync(stream, context, cancellationToken);
+                Delivered = true;
+            }
         }
 
         [Test]

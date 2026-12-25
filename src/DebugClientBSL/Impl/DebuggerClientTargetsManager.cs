@@ -1,4 +1,5 @@
-﻿using System.Collections.Generic;
+﻿using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using com.github.yukon39.DebugBSL.Client.Data;
 using com.github.yukon39.DebugBSL.Client.Internal;
@@ -16,7 +17,8 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
         public override void SubscribeSessionEvents(IDebuggerClientSession session)
         {
             session.TargetStarted += TargetStartedHandler;
-            session.TargetQuit += TargetQuitHandler;
+            // TargetQuit means dbgs has already removed the target. An explicit
+            // detach at this point can fail and interrupt the rest of the batch.
         }
 
         public async Task TargetStartedHandler(IDebuggerClientSession sender, DebugTargetId targetID) =>
@@ -39,7 +41,20 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
             request.Attach = Attach;
             request.ID.AddRange(targets);
 
-            await Executor.ExecuteAsync<RDBGEmptyResponse>(request, requestParameters);
+            var operation = Attach ? "attach" : "detach";
+            var ids = CoverageTrace.Enabled ? string.Join(",", targets.ConvertAll(target => target.ID)) : null;
+            CoverageTrace.Write($"session={Context.DebugSession} target-operation={operation} ids={ids} state=requested");
+            try
+            {
+                await Executor.ExecuteAsync<RDBGEmptyResponse>(request, requestParameters).ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                CoverageTrace.Write($"session={Context.DebugSession} target-operation={operation} ids={ids} state=failed error={exception.GetType().Name}");
+                throw;
+            }
+
+            CoverageTrace.Write($"session={Context.DebugSession} target-operation={operation} ids={ids} state=confirmed");
         }
 
         public async Task InitSettingsAsync(HTTPServerInitialDebugSettingsData data)

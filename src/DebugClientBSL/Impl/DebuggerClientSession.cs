@@ -18,8 +18,11 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
         private readonly DebuggerClientTargetsManager TargetsManager;
         private readonly DebuggerClientMeasureManager MeasureManager;
         private volatile bool Attached = false;
+        private volatile bool PollingEnabled;
+        private int PollTimeouts;
         private bool Stopping = false;
         private bool Disposed = false;
+        private Exception BackgroundPollError;
         private readonly object StateSync = new object();
         private readonly Timer PingTimer;
         private readonly SemaphoreSlim PingSemaphore = new SemaphoreSlim(1, 1);
@@ -87,10 +90,13 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
                 if (Attached)
                 {
                     Stopping = false;
+                    BackgroundPollError = null;
+                    Interlocked.Exchange(ref PollTimeouts, 0);
                     StartTimer();
                 }
             }
 
+            CoverageTrace.Write($"session={Context.DebugSession} attach-ui={result}");
             return result;
         }
 
@@ -100,7 +106,7 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
 
             var request = Context.NewSessionRequest<RDBGDetachDebugUIRequest>();
 
-            StopSession();
+            var finishedMeasurement = StopSession();
             await PingSemaphore.WaitAsync();
             try
             {
@@ -110,6 +116,11 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
                 //Logger.LogDebug("Debug detach result is {result}", Result);
 
                 return result;
+            }
+            catch (OperationCanceledException) when (finishedMeasurement)
+            {
+                CoverageTrace.Write($"session={Context.DebugSession} detach-ui-timeout-after-measurement");
+                return false;
             }
             finally
             {
@@ -122,7 +133,7 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
             await PingSemaphore.WaitAsync();
             try
             {
-                await InvokeByPingAsync();
+                await InvokeByPingAsync(tolerateTimeout: false, CancellationToken.None).ConfigureAwait(false);
             }
             finally
             {
@@ -137,7 +148,7 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
             {
                 try
                 {
-                    await InvokeByPingAsync();
+                    await InvokeByPingAsync(tolerateTimeout: false, CancellationToken.None).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -147,7 +158,45 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
             return result;
         }
 
-        private async Task<List<DBGUIExtCmdInfoBase>> PingInternalAsync()
+        internal int PollTimeoutCount => Volatile.Read(ref PollTimeouts);
+
+        internal void ResumeMeasurementPolling()
+        {
+            lock (StateSync)
+            {
+                if (Attached && !Stopping && !Disposed && !PollingEnabled)
+                    StartTimer();
+            }
+        }
+
+        internal async Task<T> CompleteMeasurementAsync<T>(Func<Func<CancellationToken, Task<bool>>, Task<T>> complete)
+        {
+            lock (StateSync)
+                StopTimer();
+
+            await PingSemaphore.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                var result = await complete(token => InvokeByPingAsync(tolerateTimeout: true, token)).ConfigureAwait(false);
+                lock (StateSync)
+                {
+                    if (BackgroundPollError != null)
+                    {
+                        throw new InvalidOperationException(
+                            "Coverage may be incomplete because a background debugger poll failed.",
+                            BackgroundPollError);
+                    }
+                }
+
+                return result;
+            }
+            finally
+            {
+                PingSemaphore.Release();
+            }
+        }
+
+        private async Task<List<DBGUIExtCmdInfoBase>> PingInternalAsync(CancellationToken cancellationToken)
         {
             var requestParameters = new RequestParameters("pingDebugUIParams")
             {
@@ -156,7 +205,7 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
 
             var request = Context.NewSessionRequest<RDBGPingDebugUIRequest>();
 
-            var response = await Executor.ExecuteAsync<RDBGPingDebugUIResponse>(request, requestParameters);
+            var response = await Executor.ExecutePollAsync<RDBGPingDebugUIResponse>(request, requestParameters, cancellationToken).ConfigureAwait(false);
             var result = response.Result;
 
             //Logger.LogDebug("Ping result size is {size}", Result.Count);
@@ -174,9 +223,16 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
 
             try
             {
-                if (Attached)
+                if (Attached && PollingEnabled)
                 {
-                    await InvokeByPingAsync();
+                    try
+                    {
+                        await InvokeByPingAsync(tolerateTimeout: true, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception exception)
+                    {
+                        HandlePingTimerException(exception);
+                    }
                 }
             }
             finally
@@ -206,42 +262,78 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
                     return;
                 }
 
-                Stopping = true;
-                Attached = false;
-                StopTimer();
+                // Keep polling on the next timer tick. The failed
+                // request may already have consumed events, so invalidate the capture.
+                BackgroundPollError ??= exception;
             }
 
-            Trace.TraceError("Background debugger ping failed: {0}", exception);
+            CoverageTrace.Write($"session={Context.DebugSession} background-poll-failed error={exception.GetType().Name}");
+            Trace.TraceError("Background debugger ping failed: {0}", exception.GetType().Name);
         }
 
-        private async Task InvokeByPingAsync() =>
-            (await PingInternalAsync()).ForEach(x => { InvokeEvent(x); });
-
-        private void InvokeEvent(DBGUIExtCmdInfoBase Command)
+        private async Task<bool> InvokeByPingAsync(bool tolerateTimeout, CancellationToken cancellationToken)
         {
-            switch (Command)
+            List<DBGUIExtCmdInfoBase> commands;
+            try
             {
-                case DBGUIExtCmdInfoStarted StartEvent:
-                    TargetStarted?.Invoke(this, StartEvent.TargetID);
-                    break;
-
-                case DBGUIExtCmdInfoQuit QuitEvent:
-                    TargetQuit?.Invoke(this, QuitEvent.TargetID);
-                    break;
-
-                case DBGUIExtCmdInfoMeasure MeasureEvent:
-                    MeasureProcessing?.Invoke(this, MeasureEvent.Measure);
-                    break;
+                commands = await PingInternalAsync(cancellationToken).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) when (tolerateTimeout)
+            {
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    var count = Interlocked.Increment(ref PollTimeouts);
+                    CoverageTrace.Write($"session={Context.DebugSession} poll-timeout count={count}");
+                }
+
+                return false;
+            }
+            foreach (var command in commands)
+            {
+                switch (command)
+                {
+                    case DBGUIExtCmdInfoStarted started:
+                        CoverageTrace.Write($"session={Context.DebugSession} target-started id={started.TargetID?.ID} type={started.TargetID?.TargetType}");
+                        await DispatchAsync(TargetStarted, handler => handler(this, started.TargetID)).ConfigureAwait(false);
+                        break;
+
+                    case DBGUIExtCmdInfoQuit quit:
+                        CoverageTrace.Write($"session={Context.DebugSession} target-quit id={quit.TargetID?.ID} type={quit.TargetID?.TargetType}");
+                        await DispatchAsync(TargetQuit, handler => handler(this, quit.TargetID)).ConfigureAwait(false);
+                        break;
+
+                    case DBGUIExtCmdInfoMeasure measure:
+                        await DispatchAsync(MeasureProcessing, handler => handler(this, measure.Measure)).ConfigureAwait(false);
+                        break;
+                }
+            }
+
+            return true;
         }
 
-        private void StartTimer() =>
+        private static async Task DispatchAsync<THandler>(THandler handlers, Func<THandler, Task> invoke)
+            where THandler : Delegate
+        {
+            if (handlers == null)
+                return;
+
+            foreach (THandler handler in handlers.GetInvocationList())
+                await invoke(handler).ConfigureAwait(false);
+        }
+
+        private void StartTimer()
+        {
+            PollingEnabled = true;
             PingTimer.Change(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+        }
 
-        private void StopTimer() =>
+        private void StopTimer()
+        {
+            PollingEnabled = false;
             PingTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
 
-        private void StopSession()
+        private bool StopSession()
         {
             lock (StateSync)
             {
@@ -250,9 +342,11 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
                     throw new ObjectDisposedException(nameof(DebuggerClientSession));
                 }
 
+                var finishedMeasurement = Attached && !PollingEnabled;
                 Stopping = true;
                 Attached = false;
                 StopTimer();
+                return finishedMeasurement;
             }
         }
 

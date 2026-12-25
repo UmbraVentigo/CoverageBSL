@@ -1,9 +1,12 @@
 ﻿using com.github.yukon39.DebugBSL.Client.Impl;
 using com.github.yukon39.DebugBSL.debugger.debugBaseData;
+using com.github.yukon39.DebugBSL.debugger.debugDBGUICommands;
+using com.github.yukon39.DebugBSL.debugger.debugMeasure;
 using com.github.yukon39.DebugBSL.debugger.debugRDBGRequestResponse;
 using NUnit.Framework;
 using System;
 using System.Net;
+using System.Net.Http;
 using System.Threading.Tasks;
 
 namespace com.github.yukon39.DebugBSL.Client.Tests
@@ -161,6 +164,93 @@ namespace com.github.yukon39.DebugBSL.Client.Tests
             Assert.That(pingReceived, Is.True);
             Assert.That(messageHandler.RequestCount, Is.EqualTo(3));
             Assert.That(result, Is.True);
+        }
+
+        [Test]
+        public async Task TestPingAwaitsServerTargetHandlers()
+        {
+            var target = new DebugTargetId { ID = Guid.NewGuid(), TargetType = DebugTargetType.Server };
+            var response = new RDBGPingDebugUIResponse();
+            response.Result.Add(new DBGUIExtCmdInfoStarted { TargetID = target });
+            var messageHandler = new MockHttpMessageHandler();
+            messageHandler.Enqueue(HttpStatusCode.OK, response);
+            messageHandler.Enqueue(HttpStatusCode.OK, new RDBGEmptyResponse());
+
+            using var session = Create(messageHandler, Guid.NewGuid());
+            var handlerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var allowNextHandler = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondHandlerCalled = false;
+            session.TargetStarted += async (_, _) =>
+            {
+                handlerStarted.SetResult();
+                await allowNextHandler.Task;
+            };
+            session.TargetStarted += (_, _) =>
+            {
+                secondHandlerCalled = true;
+                return Task.CompletedTask;
+            };
+
+            var ping = session.PingAsync();
+            try
+            {
+                await handlerStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.That(ping.IsCompleted, Is.False);
+                Assert.That(secondHandlerCalled, Is.False);
+            }
+            finally
+            {
+                allowNextHandler.TrySetResult();
+            }
+
+            await ping;
+            Assert.That(secondHandlerCalled, Is.True);
+        }
+
+        [Test]
+        public async Task TestPingPropagatesFailedServerTargetAttachment()
+        {
+            var response = new RDBGPingDebugUIResponse();
+            response.Result.Add(new DBGUIExtCmdInfoStarted
+            {
+                TargetID = new DebugTargetId { ID = Guid.NewGuid(), TargetType = DebugTargetType.Server }
+            });
+            var messageHandler = new MockHttpMessageHandler();
+            messageHandler.Enqueue(HttpStatusCode.OK, response);
+            messageHandler.Enqueue(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            {
+                Content = new StringContent("target attach failed")
+            });
+
+            using var session = Create(messageHandler, Guid.NewGuid());
+            await Assert.ThatAsync((Func<Task>)session.PingAsync, Throws.Exception.With.Message.EqualTo("target attach failed"));
+        }
+
+        [Test]
+        public async Task TestQuitDoesNotDetachAnAlreadyClosedTarget()
+        {
+            var target = new DebugTargetId { ID = Guid.NewGuid(), TargetType = DebugTargetType.Server };
+            var response = new RDBGPingDebugUIResponse();
+            response.Result.Add(new DBGUIExtCmdInfoQuit { TargetID = target });
+            response.Result.Add(new DBGUIExtCmdInfoMeasure
+            {
+                Measure = new PerformanceInfoMain { TargetID = target }
+            });
+            var messageHandler = new MockHttpMessageHandler();
+            messageHandler.Enqueue(HttpStatusCode.OK, response);
+
+            using var session = Create(messageHandler, Guid.NewGuid());
+            var measurementReceived = false;
+            session.MeasureProcessing += (_, _) =>
+            {
+                measurementReceived = true;
+                return Task.CompletedTask;
+            };
+
+            await session.PingAsync();
+
+            Assert.That(messageHandler.RequestCount, Is.EqualTo(1));
+            Assert.That(measurementReceived, Is.True);
         }
 
         [Test]

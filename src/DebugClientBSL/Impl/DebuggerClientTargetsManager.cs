@@ -1,5 +1,4 @@
-﻿using System;
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using System.Threading.Tasks;
 using com.github.yukon39.DebugBSL.Client.Data;
 using com.github.yukon39.DebugBSL.Client.Internal;
@@ -41,20 +40,7 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
             request.Attach = Attach;
             request.ID.AddRange(targets);
 
-            var operation = Attach ? "attach" : "detach";
-            var ids = CoverageTrace.Enabled ? string.Join(",", targets.ConvertAll(target => target.ID)) : null;
-            CoverageTrace.Write($"session={Context.DebugSession} target-operation={operation} ids={ids} state=requested");
-            try
-            {
-                await Executor.ExecuteAsync<RDBGEmptyResponse>(request, requestParameters).ConfigureAwait(false);
-            }
-            catch (Exception exception)
-            {
-                CoverageTrace.Write($"session={Context.DebugSession} target-operation={operation} ids={ids} state=failed error={exception.GetType().Name}");
-                throw;
-            }
-
-            CoverageTrace.Write($"session={Context.DebugSession} target-operation={operation} ids={ids} state=confirmed");
+            await Executor.ExecuteAsync<RDBGEmptyResponse>(request, requestParameters).ConfigureAwait(false);
         }
 
         public async Task InitSettingsAsync(HTTPServerInitialDebugSettingsData data)

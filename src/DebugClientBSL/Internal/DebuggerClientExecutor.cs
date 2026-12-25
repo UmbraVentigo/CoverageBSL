@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Diagnostics;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -57,28 +56,16 @@ namespace com.github.yukon39.DebugBSL.Client.Internal
 
             var requestContent = DebuggerXmlSerializer.Serialize(request);
 
-            var elapsed = CoverageTrace.Enabled ? Stopwatch.StartNew() : null;
-            try
-            {
-                var responseContent = await HttpResponseContent(requestUrl, requestContent, parameters.Command,
-                    elapsed, readPollBodySeparately, cancellationToken).ConfigureAwait(false);
-                if (string.IsNullOrEmpty(responseContent))
-                    return Activator.CreateInstance<T>();
+            var responseContent = await HttpResponseContent(requestUrl, requestContent,
+                readPollBodySeparately, cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(responseContent))
+                return Activator.CreateInstance<T>();
 
-                return DebuggerXmlSerializer.Deserialize<T>(responseContent);
-            }
-            catch (Exception exception)
-            {
-                if (elapsed != null)
-                    CoverageTrace.Write($"http command={parameters.Command} failed elapsed-ms={elapsed.ElapsedMilliseconds} error={exception.GetType().Name}");
-
-                throw;
-            }
-
+            return DebuggerXmlSerializer.Deserialize<T>(responseContent);
         }
 
-        private async Task<string> HttpResponseContent(Uri requestUrl, string requestContent, string command,
-            Stopwatch elapsed, bool readPollBodySeparately, CancellationToken cancellationToken)
+        private async Task<string> HttpResponseContent(Uri requestUrl, string requestContent,
+            bool readPollBodySeparately, CancellationToken cancellationToken)
         {
 
             var content = new StringContent(requestContent, Encoding.UTF8, "application/xml");
@@ -90,14 +77,10 @@ namespace com.github.yukon39.DebugBSL.Client.Internal
 
             var completion = readPollBodySeparately ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead;
             using var httpResponse = await Client.SendAsync(httpRequest, completion, cancellationToken).ConfigureAwait(false);
-            if (readPollBodySeparately && elapsed != null)
-                CoverageTrace.Write($"http command={command} headers status={(int)httpResponse.StatusCode} elapsed-ms={elapsed.ElapsedMilliseconds} content-length={httpResponse.Content.Headers.ContentLength}");
 
             var responseContent = readPollBodySeparately
                 ? await ReadPollBodyAsync(httpResponse.Content, cancellationToken).ConfigureAwait(false)
                 : await httpResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            if (elapsed != null)
-                CoverageTrace.Write($"http command={command} status={(int)httpResponse.StatusCode} elapsed-ms={elapsed.ElapsedMilliseconds} response-chars={responseContent.Length} encoding={string.Join(",", httpResponse.Content.Headers.ContentEncoding)}");
             if (httpResponse.IsSuccessStatusCode)
             {
                 return responseContent;

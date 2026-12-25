@@ -7,7 +7,6 @@ namespace com.github.yukon39.DebugBSL.Client.Data
     public class RequestParameters
     {
         private readonly string Resource;
-        internal string Command { get; }
         private readonly Dictionary<string, string> Parameters = new Dictionary<string, string>();
 
         public RequestParameters(string command) : this(command, "rdbg") { }
@@ -15,7 +14,6 @@ namespace com.github.yukon39.DebugBSL.Client.Data
         public RequestParameters(string command, string resource)
         {
             Resource = resource;
-            Command = command;
             Parameters.Add("cmd", command);
         }
 

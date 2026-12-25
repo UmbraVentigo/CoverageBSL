@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using com.github.yukon39.DebugBSL.Client.Data;
@@ -45,7 +44,6 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
                 await SetMeasureModeAsync(measureId).ConfigureAwait(false);
                 MeasureId = measureId;
                 debuggerSession?.ResumeMeasurementPolling();
-                CoverageTrace.Write($"session={Context.DebugSession} measurement={measureId} started");
             }
             finally
             {
@@ -94,12 +92,10 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
 
         private async Task<List<PerformanceInfoMain>> FinishMeasurementAsync(Func<CancellationToken, Task<bool>> ping)
         {
-            var measureId = MeasureId;
-            var stopAcknowledged = await TryStopMeasurementAsync(measureId).ConfigureAwait(false);
+            var stopAcknowledged = await TryStopMeasurementAsync().ConfigureAwait(false);
             MeasureId = Guid.Empty;
-            CoverageTrace.Write($"session={Context.DebugSession} measurement={measureId} stop-acknowledged={stopAcknowledged} packets={PacketCount()}");
 
-            var drained = await DrainPendingMeasurementsAsync(ping, measureId).ConfigureAwait(false);
+            var drained = await DrainPendingMeasurementsAsync(ping).ConfigureAwait(false);
 
             List<PerformanceInfoMain> result;
             lock (PerformanceInfo)
@@ -112,11 +108,10 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
             if (!stopAcknowledged || !drained || missedPoll)
                 Console.WriteLine("CoverageBSL: The coverage report may be incomplete. Using the available measurements.");
 
-            CoverageTrace.Write($"session={Context.DebugSession} measurement={measureId} received packets={result.Count}");
             return result;
         }
 
-        private async Task<bool> TryStopMeasurementAsync(Guid measureId)
+        private async Task<bool> TryStopMeasurementAsync()
         {
             // Setting measure mode to zero is safe to repeat if the reply was lost.
             for (var attempt = 1; attempt <= 2; attempt++)
@@ -128,27 +123,24 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
                 }
                 catch (OperationCanceledException)
                 {
-                    CoverageTrace.Write($"session={Context.DebugSession} measurement={measureId} stop-timeout attempt={attempt}");
+                    // Retry when the stop response times out.
                 }
             }
 
             return false;
         }
 
-        private async Task<bool> DrainPendingMeasurementsAsync(Func<CancellationToken, Task<bool>> ping, Guid measureId)
+        private async Task<bool> DrainPendingMeasurementsAsync(Func<CancellationToken, Task<bool>> ping)
         {
             // The stop reply carries no completion marker. Keep polling until
             // there has been a quiet period, and bound the wait for busy sessions.
             using var deadline = new CancellationTokenSource(DrainTimeout);
-            var elapsed = Stopwatch.StartNew();
             var quiet = Stopwatch.StartNew();
             var packets = PacketCount();
-            var polls = 0;
             var quietPolls = 0;
             while (!deadline.IsCancellationRequested)
             {
                 var pollSucceeded = await ping(deadline.Token).ConfigureAwait(false);
-                polls++;
                 var currentPackets = PacketCount();
                 if (!pollSucceeded || currentPackets != packets)
                 {
@@ -158,7 +150,6 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
                 }
                 else if (++quietPolls >= 2 && quiet.Elapsed >= DrainQuietPeriod)
                 {
-                    CoverageTrace.Write($"session={Context.DebugSession} measurement={measureId} queue-quiet polls={polls} packets={packets} elapsed-ms={elapsed.ElapsedMilliseconds}");
                     return true;
                 }
 
@@ -172,7 +163,6 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
                 }
             }
 
-            CoverageTrace.Write($"session={Context.DebugSession} measurement={measureId} queue-timeout polls={polls} packets={packets} elapsed-ms={elapsed.ElapsedMilliseconds}");
             return false;
         }
 
@@ -200,15 +190,6 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
         {
             if (performanceInfo == null)
                 throw new InvalidOperationException("The debugger returned an empty coverage measurement event.");
-
-            if (CoverageTrace.Enabled)
-            {
-                var lines = performanceInfo.ModuleData.Sum(module => (long)module.LineInfo.Count);
-                CoverageTrace.Write(
-                    $"session={Context.DebugSession} packet-session={performanceInfo.SessionID} " +
-                    $"target={performanceInfo.TargetID?.ID} type={performanceInfo.TargetID?.TargetType} " +
-                    $"modules={performanceInfo.ModuleData.Count} lines={lines}");
-            }
 
             lock (PerformanceInfo)
                 PerformanceInfo.Add(performanceInfo);

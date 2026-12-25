@@ -96,7 +96,6 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
                 }
             }
 
-            CoverageTrace.Write($"session={Context.DebugSession} attach-ui={result}");
             return result;
         }
 
@@ -119,7 +118,6 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
             }
             catch (OperationCanceledException) when (finishedMeasurement)
             {
-                CoverageTrace.Write($"session={Context.DebugSession} detach-ui-timeout-after-measurement");
                 return false;
             }
             finally
@@ -267,8 +265,7 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
                 BackgroundPollError ??= exception;
             }
 
-            CoverageTrace.Write($"session={Context.DebugSession} background-poll-failed error={exception.GetType().Name}");
-            Trace.TraceError("Background debugger ping failed: {0}", exception.GetType().Name);
+            Trace.TraceError("Background debugger ping failed: {0}", exception);
         }
 
         private async Task<bool> InvokeByPingAsync(bool tolerateTimeout, CancellationToken cancellationToken)
@@ -282,8 +279,7 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
             {
                 if (!cancellationToken.IsCancellationRequested)
                 {
-                    var count = Interlocked.Increment(ref PollTimeouts);
-                    CoverageTrace.Write($"session={Context.DebugSession} poll-timeout count={count}");
+                    Interlocked.Increment(ref PollTimeouts);
                 }
 
                 return false;
@@ -293,12 +289,10 @@ namespace com.github.yukon39.DebugBSL.Client.Impl
                 switch (command)
                 {
                     case DBGUIExtCmdInfoStarted started:
-                        CoverageTrace.Write($"session={Context.DebugSession} target-started id={started.TargetID?.ID} type={started.TargetID?.TargetType}");
                         await DispatchAsync(TargetStarted, handler => handler(this, started.TargetID)).ConfigureAwait(false);
                         break;
 
                     case DBGUIExtCmdInfoQuit quit:
-                        CoverageTrace.Write($"session={Context.DebugSession} target-quit id={quit.TargetID?.ID} type={quit.TargetID?.TargetType}");
                         await DispatchAsync(TargetQuit, handler => handler(this, quit.TargetID)).ConfigureAwait(false);
                         break;
 
